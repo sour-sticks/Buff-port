@@ -43,7 +43,12 @@ static SPARES: AtomicUsize = AtomicUsize::new(SPARE);
 /// Asked once a second.
 pub(crate) fn room(memory: Option<[u64; 4]>) {
     let pressure = crate::residency::pressured();
-    let limit = spares(memory, crate::host::keep_freed() && !pressure);
+    let keep = crate::host::keep_freed() && !pressure;
+    let limit = if buffy_adaptive_pool() {
+        buffy_spares(memory, keep)
+    } else {
+        spares(memory, keep)
+    };
     SPARES.store(limit, Ordering::Relaxed);
     let tick = now();
     // A full pool can become idle while another subsystem needs the VRAM.
@@ -62,6 +67,38 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
         };
         pool.reclaim(tick, staging_limit, true);
     }
+}
+
+fn buffy_adaptive_pool() -> bool {
+    static ON: std::sync::OnceLock<bool> =
+        std::sync::OnceLock::new();
+
+    *ON.get_or_init(|| {
+        std::env::var_os("BUFFY_ADAPTIVE_POOL")
+            .is_some_and(|v| v == "1")
+    })
+}
+
+fn buffy_spares(memory: Option<[u64; 4]>, keep: bool) -> usize {
+    if !keep {
+        return SPARE;
+    }
+
+    let Some([budget, used, ..]) = memory else {
+        return SPARE;
+    };
+
+    if budget == 0 {
+        return SPARE;
+    }
+
+    let ceiling = budget / 8;
+    let target = budget / 5 * 4;
+    let headroom = target.saturating_sub(used);
+
+    let blocks = ceiling.min(headroom) / BLOCK;
+
+    (blocks as usize).clamp(SPARE, SPARE_KEPT)
 }
 
 fn spares(memory: Option<[u64; 4]>, keep: bool) -> usize {
@@ -745,6 +782,76 @@ mod tests {
             assert!((0..4096).all(|i| *data.add(i) == 0));
             // SAFETY: plain query.
             assert!(host.device.GetDeviceRemovedReason().is_ok());
+        }
+    }
+}
+
+
+#[cfg(test)]
+mod buffy_adaptive_pool_tests {
+    use super::*;
+
+    const GIB: u64 = 1 << 30;
+
+    fn memory(budget: u64, percent: u64) -> Option<[u64; 4]> {
+        Some([budget, budget / 100 * percent, 0, 0])
+    }
+
+    #[test]
+    fn small_gpu_budgets_scale() {
+        assert_eq!(buffy_spares(memory(4 * GIB, 50), true), 8);
+        assert_eq!(buffy_spares(memory(5 * GIB, 50), true), 10);
+        assert_eq!(buffy_spares(memory(8 * GIB, 50), true), 16);
+    }
+
+    #[test]
+    fn large_gpu_budgets_scale() {
+        assert_eq!(buffy_spares(memory(16 * GIB, 50), true), 32);
+        assert_eq!(buffy_spares(memory(24 * GIB, 50), true), 48);
+        assert_eq!(buffy_spares(memory(64 * GIB, 50), true), SPARE_KEPT);
+    }
+
+    #[test]
+    fn retention_tapers_with_usage() {
+        let budget = 5 * GIB;
+
+        assert_eq!(buffy_spares(memory(budget, 50), true), 10);
+        assert_eq!(buffy_spares(memory(budget, 70), true), 8);
+        assert_eq!(buffy_spares(memory(budget, 75), true), 4);
+        assert_eq!(buffy_spares(memory(budget, 85), true), SPARE);
+    }
+
+    #[test]
+    fn pressure_preserves_normal_minimum() {
+        assert_eq!(buffy_spares(memory(5 * GIB, 20), false), SPARE);
+    }
+
+    #[test]
+    fn unavailable_budget_is_handled() {
+        assert_eq!(buffy_spares(None, true), SPARE);
+        assert_eq!(buffy_spares(Some([0, 0, 0, 0]), true), SPARE);
+    }
+
+    #[test]
+    fn over_budget_usage_does_not_underflow() {
+        assert_eq!(
+            buffy_spares(Some([4 * GIB, 6 * GIB, 0, 0]), true),
+            SPARE
+        );
+    }
+
+    #[test]
+    fn retention_never_increases_with_usage() {
+        let budget = 5 * GIB;
+        let mut previous = SPARE_KEPT;
+
+        for percent in 0..=120 {
+            let current = buffy_spares(memory(budget, percent), true);
+
+            assert!(current <= previous);
+            assert!((SPARE..=SPARE_KEPT).contains(&current));
+
+            previous = current;
         }
     }
 }

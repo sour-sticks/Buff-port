@@ -636,14 +636,57 @@ pub(crate) fn take_drops() -> Vec<(String, u64)> {
 }
 
 /// The stage's container, if it has one.
-fn copy(stage: &'static str, code: &Bytecode) -> Option<Arc<Shader>> {
-    if code.code.is_null() || code.size == 0 {
-        return None;
+const BUFFY_MAX_SHADER_BYTES: usize = 16 * 1024 * 1024;
+
+fn copy(
+    stage: &'static str,
+    code: &Bytecode,
+) -> Result<Option<Arc<Shader>>, HRESULT> {
+    if code.size == 0 {
+        return Ok(None);
     }
-    // SAFETY: the title passes `size` bytes of shader code.
-    Some(shader(stage, unsafe {
-        std::slice::from_raw_parts(code.code, code.size)
-    }))
+
+    if code.code.is_null()
+        || code.size > BUFFY_MAX_SHADER_BYTES
+        || (code.code as usize).checked_add(code.size).is_none()
+    {
+        tracing::warn!(
+            stage,
+            size = code.size,
+            "invalid shader bytecode range"
+        );
+        return Err(E_INVALIDARG);
+    }
+
+    #[cfg(windows)]
+    {
+        let mut bytes = Vec::new();
+
+        if bytes.try_reserve_exact(code.size).is_err() {
+            return Err(0x8007000Eu32 as HRESULT);
+        }
+
+        bytes.resize(code.size, 0u8);
+
+        if !crate::host::read_into(code.code, &mut bytes) {
+            tracing::warn!(
+                stage,
+                size = code.size,
+                "unreadable shader bytecode"
+            );
+            return Err(E_INVALIDARG);
+        }
+
+        Ok(Some(shader(stage, &bytes)))
+    }
+
+    #[cfg(not(windows))]
+    {
+        // Retains the existing caller-validity contract.
+        Ok(Some(shader(stage, unsafe {
+            std::slice::from_raw_parts(code.code, code.size)
+        })))
+    }
 }
 
 fn hand_out(
@@ -693,7 +736,14 @@ pub(crate) extern "system" fn create_graphics(
         return E_INVALIDARG;
     };
     let stages = GRAPHICS_STAGES.iter().zip(&desc.stages);
-    let shaders = stages.filter_map(|(s, c)| copy(s, c)).collect();
+    let mut shaders = Vec::new();
+    for (stage, code) in stages {
+        match copy(stage, code) {
+            Ok(Some(shader)) => shaders.push(shader),
+            Ok(None) => {}
+            Err(hr) => return hr,
+        }
+    }
     hand_out(
         shaders,
         #[cfg(windows)]
@@ -714,8 +764,12 @@ pub(crate) extern "system" fn create_compute(
     let Some(desc) = (unsafe { desc.as_ref() }) else {
         return E_INVALIDARG;
     };
+    let shaders = match copy("compute", &desc.stage) {
+        Ok(shader) => shader.into_iter().collect(),
+        Err(hr) => return hr,
+    };
     hand_out(
-        copy("compute", &desc.stage).into_iter().collect(),
+        shaders,
         #[cfg(windows)]
         None,
         iid,
@@ -793,21 +847,35 @@ pub(crate) extern "system" fn create_stream(
     #[cfg(windows)]
     let mut graphics = host::GraphicsState::default();
     let mut at = 0;
-    while at + 8 <= desc.size {
+    while desc.size.saturating_sub(at) >= 8 {
         // SAFETY: inside the stream the title passes.
         let kind = unsafe { desc.stream.add(at).cast::<u32>().read_unaligned() };
         let Some((size, stage)) = subobject(kind) else {
             tracing::warn!(
                 kind,
                 at,
-                "pipeline subobject of unknown size; the rest is ignored"
+                "pipeline subobject of unknown size; stream rejected"
             );
-            break;
+            return E_INVALIDARG;
         };
+        if size > desc.size - at {
+            tracing::warn!(
+                kind,
+                at,
+                size,
+                stream_size = desc.size,
+                "truncated pipeline subobject"
+            );
+            return E_INVALIDARG;
+        }
         if let Some(stage) = stage {
             // SAFETY: a shader subobject has its bytecode at +8.
-            let code = unsafe { &*desc.stream.add(at + 8).cast::<Bytecode>() };
-            shaders.extend(copy(stage, code));
+            let code = unsafe { desc.stream.add(at + 8).cast::<Bytecode>().read_unaligned() };
+            match copy(stage, &code) {
+                Ok(Some(shader)) => shaders.push(shader),
+                Ok(None) => {}
+                Err(hr) => return hr,
+            }
         }
         #[cfg(windows)]
         // SAFETY: a whole subobject of this kind lies at `at`.
@@ -815,6 +883,14 @@ pub(crate) extern "system" fn create_stream(
             graphics.read(kind, desc.stream.add(at))
         };
         at += size;
+    }
+    if at != desc.size {
+        tracing::warn!(
+            at,
+            stream_size = desc.size,
+            "incomplete pipeline stream"
+        );
+        return E_INVALIDARG;
     }
     hand_out(
         shaders,
@@ -999,5 +1075,94 @@ mod tests {
                 (1, 28)
             );
         }
+    }
+}
+
+
+#[cfg(all(test, windows))]
+mod buffy_shader_memory_tests {
+    use super::*;
+
+    #[test]
+    fn empty_bytecode_is_absent() {
+        let code = Bytecode {
+            code: std::ptr::null(),
+            size: 0,
+        };
+
+        assert!(matches!(copy("compute", &code), Ok(None)));
+    }
+
+    #[test]
+    fn null_nonempty_bytecode_is_rejected() {
+        let code = Bytecode {
+            code: std::ptr::null(),
+            size: 16,
+        };
+
+        assert!(matches!(
+            copy("compute", &code),
+            Err(E_INVALIDARG)
+        ));
+    }
+
+    #[test]
+    fn oversized_bytecode_is_rejected() {
+        let bytes = [1u8; 8];
+
+        let code = Bytecode {
+            code: bytes.as_ptr(),
+            size: BUFFY_MAX_SHADER_BYTES + 1,
+        };
+
+        assert!(matches!(
+            copy("compute", &code),
+            Err(E_INVALIDARG)
+        ));
+    }
+
+    #[test]
+    fn overflowing_address_is_rejected() {
+        let code = Bytecode {
+            code: std::ptr::without_provenance(usize::MAX - 7),
+            size: 16,
+        };
+
+        assert!(matches!(
+            copy("compute", &code),
+            Err(E_INVALIDARG)
+        ));
+    }
+
+    #[test]
+    fn unreadable_bytecode_is_rejected() {
+        let code = Bytecode {
+            code: std::ptr::without_provenance(0x10),
+            size: 16,
+        };
+
+        assert!(matches!(
+            copy("compute", &code),
+            Err(E_INVALIDARG)
+        ));
+    }
+
+    #[test]
+    fn identical_bytecode_shares_allocation() {
+        let a = [41u8; 32];
+        let b = [41u8; 32];
+
+        let first = copy("compute", &Bytecode {
+            code: a.as_ptr(),
+            size: a.len(),
+        }).unwrap().unwrap();
+
+        let second = copy("compute", &Bytecode {
+            code: b.as_ptr(),
+            size: b.len(),
+        }).unwrap().unwrap();
+
+        assert!(Arc::ptr_eq(&first, &second));
+        assert_eq!(first.container.as_slice(), &a);
     }
 }

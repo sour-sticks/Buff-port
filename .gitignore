@@ -68,3 +68,11 @@ frames/
 research/
 notes-private/
 scarlett-data/
+
+# Project Buffy local working files: patch archives with built binaries,
+# benchmark logs from game runs, editor backups, and a nested clone
+engine/buffy-releases/
+engine/buffy-benchmarks/
+*.buffy-*
+engine/shader_results.txt
+/ScarlettPort/

@@ -733,6 +733,11 @@ impl HostPipeline {
                 return Err(told(format!("host root signature refused: {e}")));
             }
         };
+        // Patch 009A: every pipeline made below on this thread with this
+        // root signature (compute, graphics, mesh, depth bounds, a retry
+        // without the rectangle stage) leaves the library out if it has
+        // static samplers (`library::with_static_samplers`).
+        let _static_samplers = super::library::with_static_samplers(!samplers.is_empty());
         let code = |i: usize| {
             stages.get(i).and_then(|(s, _)| s.translated()).map_or(
                 D3D12_SHADER_BYTECODE::default(),

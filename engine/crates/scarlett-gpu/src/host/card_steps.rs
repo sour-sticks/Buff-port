@@ -659,6 +659,12 @@ impl Host {
     /// way or the old wait is due. Under the submission lock.
     pub(super) fn card_steps(&self, runs: &[&HostList]) -> Option<Taken> {
         if stage() == 0 || !relay_exact() {
+            // Patch 008A: the next wait for a read is told why it stayed.
+            refused(if stage() == 0 {
+                "steps on the card are off (SCARLETT_CARD_STEPS unset or 0)"
+            } else {
+                "the relay's second stage is off (SCARLETT_RELAY=2)"
+            });
             return None;
         }
         let (written, copies) = {
@@ -678,9 +684,7 @@ impl Host {
             Ok(taken) => taken,
             Err(why) => {
                 DONE[3].fetch_add(1, Ordering::Relaxed);
-                #[cfg(feature = "diagnostics")]
                 refused(why);
-                let _ = why;
                 None
             }
         }

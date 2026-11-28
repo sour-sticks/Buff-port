@@ -2985,17 +2985,151 @@ fn fill_is_titles(src: usize, len: usize) -> bool {
     on && len <= SMALL && (crate::watch::written_since_taken(src, len) || !crate::watch::landed_lately(src, len, 600))
 }
 
-/// Diagnostics: the waits for flights, by what waited, why it was not done
-/// on the card ([`card_steps`]), its bytes, and the declared write it lies
-/// in (start, bytes).
-#[cfg(feature = "diagnostics")]
+/// Whether waits for flights are attributed to what waited ([`BlameTable`]):
+/// always with the `diagnostics` feature; otherwise `SCARLETT_WAIT_BLAME=1`
+/// (Patch 008A; off by default, read once per process). Counting only: no
+/// wait, order or step changes with it.
+fn wait_blame() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    cfg!(feature = "diagnostics") || *ON.get_or_init(|| std::env::var_os("SCARLETT_WAIT_BLAME").is_some_and(|v| v == "1"))
+}
+
+/// The waits for flights, by what waited, why it was not done on the card
+/// ([`card_steps`]), its bytes, and the declared write it lies in (start,
+/// bytes).
 type Blamed = (&'static str, &'static str, usize, usize, usize);
-/// How often and how long, and the address the last one read.
-#[cfg(feature = "diagnostics")]
-static BLAME: Mutex<Option<std::collections::HashMap<Blamed, (u64, u64, usize)>>> = Mutex::new(None);
-/// What the wait that comes next is for, and why not on the card.
-#[cfg(feature = "diagnostics")]
-static BLAMED: Mutex<(Option<(Blamed, usize)>, &'static str)> = Mutex::new((None, ""));
+
+/// What waited for flights, and how long (Patch 008A: the table the
+/// `diagnostics` feature kept, taken out on its own so it can be tested and
+/// asked for in a plain build).
+#[derive(Default)]
+struct BlameTable {
+    /// What the wait that comes next is for (and the address it reads).
+    next: Option<(Blamed, usize)>,
+    /// Why [`card_steps`] left the next wait in place.
+    refused: &'static str,
+    /// Per key: waits, microseconds, the address the last one read.
+    all: std::collections::HashMap<Blamed, (u64, u64, usize)>,
+}
+
+impl BlameTable {
+    /// The wait that comes next is for a read of `len` bytes at `at` by
+    /// `kind`, in the declared writes `written` (in order, joined).
+    fn name(&mut self, kind: &'static str, written: &[(usize, usize)], at: usize, len: usize) {
+        let i = written.partition_point(|r| r.1 <= at);
+        let (from, to) = written.get(i).copied().unwrap_or((0, 0));
+        self.next = Some(((kind, self.refused, len, from, to - from), at));
+    }
+
+    /// [`card_steps`] refused the submission for `why`.
+    fn refuse(&mut self, why: &'static str) {
+        (self.next, self.refused) = (None, why);
+    }
+
+    /// A wait for `why` took `us`: counted under what was last named (for
+    /// title memory read, or changed under shader writes), or the reason.
+    fn waited(&mut self, why: usize, us: u64) {
+        let (named, refused) = (self.next.take(), std::mem::take(&mut self.refused));
+        let (key, at) = match (why, named) {
+            (WHY_READ | WHY_STALE, Some(named)) => named,
+            (WHY_READ, None) => (("a host copy of what a copy done on the card wrote", refused, 0, 0, 0), 0),
+            _ => {
+                let kind = match why {
+                    WHY_SYNC => "a synchronous submission, a present or the sweep",
+                    WHY_VALUE => "a memory value",
+                    WHY_STALE => "title memory changed under shader writes",
+                    WHY_RUN => "a step of ours",
+                    WHY_MOST => "lists in the air",
+                    WHY_FENCE => "a blocking fence wait",
+                    _ => "another reason",
+                };
+                ((kind, "", 0, 0, 0), 0)
+            }
+        };
+        let e = self.all.entry(key).or_default();
+        *e = (e.0 + 1, e.1 + us, at);
+    }
+
+    /// The `n` that waited longest, longest first (ties by key); the table
+    /// starts again.
+    fn take_top(&mut self, n: usize) -> Vec<(Blamed, (u64, u64, usize))> {
+        let mut all: Vec<_> = std::mem::take(&mut self.all).into_iter().collect();
+        all.sort_unstable_by(|a, b| b.1.1.cmp(&a.1.1).then_with(|| a.0.cmp(&b.0)));
+        all.truncate(n);
+        all
+    }
+}
+
+static BLAME: Mutex<Option<BlameTable>> = Mutex::new(None);
+
+#[cfg(test)]
+mod blame_tests {
+    use super::*;
+
+    /// Patch 008A: a wait for a read is counted under what read, its bytes,
+    /// the declared write it lies in and why the card did not take it; the
+    /// next wait starts clean.
+    #[test]
+    fn a_read_wait_is_blamed_on_the_read_its_range_and_the_refusal() {
+        let mut t = BlameTable::default();
+        let written = [(0x1000, 0x2000), (0x8000, 0x9_0000)];
+        t.refuse("a texture reads it");
+        t.name("a fill of upload memory", &written, 0x8100, 480);
+        t.waited(WHY_READ, 30_000);
+        t.refuse("a texture reads it");
+        t.name("a fill of upload memory", &written, 0x8400, 480);
+        t.waited(WHY_READ, 2_000);
+        let key = ("a fill of upload memory", "a texture reads it", 480, 0x8000, 0x8_8000);
+        assert_eq!(t.all.get(&key), Some(&(2, 32_000, 0x8400)));
+        assert!(t.next.is_none() && t.refused.is_empty(), "taken by the wait");
+        // A read wait with nothing named: a host copy of a copy on the card.
+        t.refuse("a copy done on the card is read through another host copy");
+        t.waited(WHY_READ, 5);
+        let card = ("a host copy of what a copy done on the card wrote", "a copy done on the card is read through another host copy", 0, 0, 0);
+        assert_eq!(t.all.get(&card), Some(&(1, 5, 0)));
+    }
+
+    /// A wait for another reason is counted under the reason, not under a
+    /// read named before it.
+    #[test]
+    fn other_waits_are_blamed_on_their_reason() {
+        let mut t = BlameTable::default();
+        t.name("a texture", &[(0, 0x100)], 0x10, 0x20);
+        t.waited(WHY_SYNC, 7);
+        assert_eq!(t.all.len(), 1);
+        assert_eq!(t.all.get(&("a synchronous submission, a present or the sweep", "", 0, 0, 0)), Some(&(1, 7, 0)));
+        assert!(t.next.is_none());
+    }
+
+    #[test]
+    fn the_longest_waits_come_first_and_the_table_starts_again() {
+        let mut t = BlameTable::default();
+        for (why, us) in [(WHY_SYNC, 10), (WHY_VALUE, 300), (WHY_FENCE, 20), (WHY_VALUE, 1)] {
+            t.waited(why, us);
+        }
+        let top = t.take_top(2);
+        assert_eq!(top.iter().map(|(k, v)| (k.0, v.1)).collect::<Vec<_>>(), [("a memory value", 301), ("a blocking fence wait", 20)]);
+        assert!(t.all.is_empty());
+    }
+
+    /// Off by default: with the switch unset (as in the standard suite) the
+    /// global table is never made.
+    #[test]
+    fn blame_is_off_unless_asked_for() {
+        if cfg!(feature = "diagnostics") || std::env::var_os("SCARLETT_WAIT_BLAME").is_some() {
+            return;
+        }
+        assert!(!wait_blame());
+        blamed(WHY_SYNC, 1);
+        assert!(BLAME.lock().unwrap_or_else(|e| e.into_inner()).is_none());
+    }
+}
+
+fn with_blame(f: impl FnOnce(&mut BlameTable)) {
+    if wait_blame() {
+        f(BLAME.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default));
+    }
+}
 
 /// Diagnostics: shader writes declared over a megabyte or more: the range
 /// (from, to) and what declares it ([`wide_write`]): how often, and its
@@ -3028,82 +3162,72 @@ pub(crate) fn wide_write(address: u64, len: u64, pipeline: usize) {
     e.0 += 1;
 }
 
-#[cfg(feature = "diagnostics")]
 fn blame(kind: &'static str, written: &[(usize, usize)], at: usize, len: usize) {
-    let i = written.partition_point(|r| r.1 <= at);
-    let (from, to) = written.get(i).copied().unwrap_or((0, 0));
-    let mut blamed = BLAMED.lock().unwrap_or_else(|e| e.into_inner());
-    let why = blamed.1;
-    blamed.0 = Some(((kind, why, len, from, to - from), at));
+    with_blame(|t| t.name(kind, written, at, len));
 }
 
 /// Why [`card_steps`] left the submission to the wait that comes next.
-#[cfg(feature = "diagnostics")]
 fn refused(why: &'static str) {
-    *BLAMED.lock().unwrap_or_else(|e| e.into_inner()) = (None, why);
+    with_blame(|t| t.refuse(why));
 }
 
 /// The wait that comes next is for these ranges ([`stale_under_flights`]).
-#[cfg(feature = "diagnostics")]
 fn blame_stale(stale: &[(std::sync::Arc<crate::shadow::Shadow>, usize, usize)]) {
     if let Some((shadow, from, _)) = stale.first() {
-        let (start, len) = shadow.span();
-        let key = ("title memory changed under shader writes", crate::shadow::stale_why(), 0, start as usize, len as usize);
-        BLAMED.lock().unwrap_or_else(|e| e.into_inner()).0 = Some((key, *from));
+        with_blame(|t| {
+            let (start, len) = shadow.span();
+            #[cfg(feature = "diagnostics")]
+            let why = crate::shadow::stale_why();
+            // (Why it could not be put in under the writes is kept by the
+            // `diagnostics` feature alone.)
+            #[cfg(not(feature = "diagnostics"))]
+            let why = "why: with the diagnostics feature only";
+            let key = ("title memory changed under shader writes", why, 0, start as usize, len as usize);
+            t.next = Some((key, *from));
+        });
     }
 }
 
 /// The wait for what [`blame`] last named, or a wait of another reason than
 /// title memory read, took `us`.
-#[cfg(feature = "diagnostics")]
 fn blamed(why: usize, us: u64) {
-    let (named, refused) = std::mem::replace(&mut *BLAMED.lock().unwrap_or_else(|e| e.into_inner()), (None, ""));
-    let (key, at) = match (why, named) {
-        (WHY_READ | WHY_STALE, Some(named)) => named,
-        (WHY_READ, None) => (("a host copy of what a copy done on the card wrote", refused, 0, 0, 0), 0),
-        _ => {
-            let kind = match why {
-                WHY_SYNC => "a synchronous submission, a present or the sweep",
-                WHY_VALUE => "a memory value",
-                WHY_STALE => "title memory changed under shader writes",
-                WHY_RUN => "a step of ours",
-                WHY_MOST => "lists in the air",
-                WHY_FENCE => "a blocking fence wait",
-                _ => "another reason",
-            };
-            ((kind, "", 0, 0, 0), 0)
-        }
-    };
-    let mut all = BLAME.lock().unwrap_or_else(|e| e.into_inner());
-    let e = all.get_or_insert_with(Default::default).entry(key).or_default();
-    *e = (e.0 + 1, e.1 + us, at);
+    with_blame(|t| t.waited(why, us));
 }
 
 /// For the frame-rate line: the five that waited longest.
-#[cfg(feature = "diagnostics")]
 fn log_blame(frames: f64) {
-    let all = BLAME.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
+    if !wait_blame() {
+        return;
+    }
+    let top = BLAME.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).take_top(5);
+    #[cfg(feature = "diagnostics")]
     let wide = WIDE_WRITES.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
-    let mut all: Vec<_> = all.into_iter().collect();
-    all.sort_unstable_by_key(|(_, (_, us, _))| std::cmp::Reverse(*us));
-    for ((kind, why, len, from, size), (n, us, at)) in all.into_iter().take(5) {
-        // The passes that declare it written, the ones that do so most.
-        let mut passes: std::collections::BTreeMap<&str, u64> = std::collections::BTreeMap::new();
-        for ((a, b, _), (n, shaders)) in &wide {
-            if *a < at + len && at < *b {
-                *passes.entry(shaders).or_default() += n;
+    for ((kind, why, len, from, size), (n, us, at)) in top {
+        // The passes that declare it written, the ones that do so most
+        // (counted with the `diagnostics` feature alone).
+        #[cfg(feature = "diagnostics")]
+        let passes = {
+            let mut passes: std::collections::BTreeMap<&str, u64> = std::collections::BTreeMap::new();
+            for ((a, b, _), (n, shaders)) in &wide {
+                if *a < at + len && at < *b {
+                    *passes.entry(shaders).or_default() += n;
+                }
             }
-        }
-        let mut passes: Vec<(&str, u64)> = passes.into_iter().collect();
-        passes.sort_unstable_by_key(|p| std::cmp::Reverse(p.1));
-        let passes: Vec<String> =
-            passes.into_iter().take(5).map(|(shaders, n)| format!("{shaders} {:.1}x", n as f64 / frames)).collect();
+            let mut passes: Vec<(&str, u64)> = passes.into_iter().collect();
+            passes.sort_unstable_by_key(|p| std::cmp::Reverse(p.1));
+            let passes: Vec<String> =
+                passes.into_iter().take(5).map(|(shaders, n)| format!("{shaders} {:.1}x", n as f64 / frames)).collect();
+            passes.join(", ")
+        };
+        #[cfg(not(feature = "diagnostics"))]
+        let passes = "counted with the diagnostics feature only";
         tracing::info!(
-            "waited for flights, per frame: {:.1} ms in {:.2} waits for {kind} +{len:#x} (last at {at:#x}), in shader writes declared \
-             over {from:#x}+{size:#x} (declared per frame over a megabyte or more there, by shader: {}){}{why}",
+            "BUFFY008 waited for flights, per frame: {:.1} ms in {:.2} waits ({:.1} ms each) for {kind} +{len:#x} (last at {at:#x}), \
+             in shader writes declared over {from:#x}+{size:#x} (declared per frame over a megabyte or more there, by shader: {}){}{why}",
             us as f64 / 1e3 / frames,
             n as f64 / frames,
-            passes.join(", "),
+            us as f64 / 1e3 / n.max(1) as f64,
+            passes,
             match (why.is_empty(), kind) {
                 (true, _) => "",
                 (_, "title memory changed under shader writes") => "; not put in under them: ",
@@ -3140,7 +3264,6 @@ fn blocked_by(written: &[(usize, usize)], runs: &[&HostList], count: bool) -> Op
                     if let Some(_read) = copy_blocked(written, dst, src, len) {
                         if count {
                             LATE_STATS[15].fetch_add(1, Ordering::Relaxed);
-                            #[cfg(feature = "diagnostics")]
                             if _read {
                                 blame("a buffer copy's source", written, src, len);
                             } else {
@@ -3154,7 +3277,6 @@ fn blocked_by(written: &[(usize, usize)], runs: &[&HostList], count: bool) -> Op
                     if read_blocked(written, src, len) {
                         if count {
                             LATE_STATS[16].fetch_add(1, Ordering::Relaxed);
-                            #[cfg(feature = "diagnostics")]
                             blame("a fill of upload memory", written, src, len);
                         }
                         return Some(WHY_READ);
@@ -3165,7 +3287,6 @@ fn blocked_by(written: &[(usize, usize)], runs: &[&HostList], count: bool) -> Op
                     if touches(written, at, at + len) {
                         if count {
                             LATE_STATS[17].fetch_add(1, Ordering::Relaxed);
-                            #[cfg(feature = "diagnostics")]
                             blame("a texture", written, at, len);
                         }
                         return Some(WHY_READ);
@@ -3175,7 +3296,6 @@ fn blocked_by(written: &[(usize, usize)], runs: &[&HostList], count: bool) -> Op
                     if touches(written, at, at.saturating_add(len)) {
                         if count {
                             LATE_STATS[17].fetch_add(1, Ordering::Relaxed);
-                            #[cfg(feature = "diagnostics")]
                             blame("a movie plane", written, at, len);
                         }
                         return Some(WHY_READ);
@@ -3188,7 +3308,6 @@ fn blocked_by(written: &[(usize, usize)], runs: &[&HostList], count: bool) -> Op
                     place::Waits::Yes => {
                         if count {
                             LATE_STATS[15].fetch_add(1, Ordering::Relaxed);
-                            #[cfg(feature = "diagnostics")]
                             blame("a buffer copy at its place", written, p.src, p.len);
                         }
                         return Some(WHY_READ);
@@ -3552,7 +3671,6 @@ fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
     LATE_STATS[12].fetch_add(us, Ordering::Relaxed);
     LATE_WAITED[why.min(10)].fetch_add(us, Ordering::Relaxed);
     SUBMISSION_US[1].fetch_add(us, Ordering::Relaxed);
-    #[cfg(feature = "diagnostics")]
     blamed(why, us);
 }
 
@@ -3862,7 +3980,6 @@ fn late_line(frames: f64) {
     card_steps::log(frames);
     crate::watch::port_guard_line(frames);
     crate::picked::log(frames);
-    #[cfg(feature = "diagnostics")]
     log_blame(frames);
     if late_exact() {
         let [pages, runs, bytes] = crate::shadow::merged_stats().map(|n| n as f64 / frames);
@@ -4666,8 +4783,8 @@ impl Host {
             // compare's own root signature.
             let recorded = unsafe {
                 (|| -> windows::core::Result<ID3D12CommandList> {
-                    allocator.Reset()?;
-                    list.Reset(allocator, None)?;
+                    allocator.Reset().map_err(|e| { tracing::error!(error = %e, "BUFFY005 AllocatorReset"); e })?;
+                    list.Reset(allocator, None).map_err(|e| { tracing::error!(error = %e, "BUFFY005 CommandListReset"); e })?;
                     // What the submission's shaders wrote, first.
                     list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
                         Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
@@ -4692,8 +4809,8 @@ impl Host {
                         card_pass(list, &r.span, size as u32, r.at, if flown && !r.picked { 2 } else { 1 });
                         CARD_PASSES[2].fetch_add(1, Ordering::Relaxed);
                     }
-                    list.Close()?;
-                    list.cast()
+                    list.Close().map_err(|e| { tracing::error!(error = %e, "BUFFY005 CommandListClose"); e })?;
+                    list.cast().map_err(|e| { tracing::error!(error = %e, "BUFFY005 InterfaceCast"); e })
                 })()
             };
             match recorded {
@@ -5562,6 +5679,8 @@ impl Host {
                 let gpu = waiting.elapsed();
                 LATE_STATS[12].fetch_add(gpu.as_micros() as u64, Ordering::Relaxed);
                 LATE_WAITED[why.min(10)].fetch_add(gpu.as_micros() as u64, Ordering::Relaxed);
+                // Patch 008A: the settle's wait is attributed as the relay's is.
+                blamed(why, gpu.as_micros() as u64);
                 SUBMISSION_US[1].fetch_add(gpu.as_micros() as u64, Ordering::Relaxed);
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::card_waited(gpu.as_micros() as u64, || {
@@ -5670,7 +5789,6 @@ impl Host {
     ) {
         if relay_exact() && card_steps::stage() > 0 {
             for _ in 0..3 {
-                #[cfg(feature = "diagnostics")]
                 blame_stale(&stale);
                 relay_wait(WHY_STALE, |_| stale.iter().all(|(shadow, from, to)| !shadow.writes_pending_in(*from, *to)));
                 crate::watch::ask_once(ranges);
@@ -5680,7 +5798,6 @@ impl Host {
                 }
             }
         }
-        #[cfg(feature = "diagnostics")]
         blame_stale(&stale);
         self.settle(submitted, WHY_STALE);
         crate::watch::ask_once(ranges);
@@ -9390,6 +9507,23 @@ impl Meter {
                     crate::descriptor::host::STALE[2].load(Ordering::Relaxed),
                     crate::descriptor::host::STALE[3].load(Ordering::Relaxed),
                     crate::descriptor::host::STALE[4].load(Ordering::Relaxed)
+                );
+            }
+            // Patch 007A: queue fairness, asked for alone (`SCARLETT_QUEUE_FAIRNESS=1`).
+            if crate::descriptor::host::queue_fairness() {
+                let [again, fresh, held, a50, a95, amax, f50, f95, fmax] =
+                    crate::draw::HEAP_TEXTURES_FAIRNESS.each_ref().map(|c| c.load(Ordering::Relaxed));
+                let [passes, handed, looked] = crate::draw::HEAP_TEXTURES_PASSES.each_ref().map(|c| c.load(Ordering::Relaxed));
+                let stops: Vec<String> = crate::draw::PassStop::NAMES
+                    .iter()
+                    .zip(crate::draw::HEAP_TEXTURES_STOPS.each_ref().map(|c| c.load(Ordering::Relaxed)))
+                    .map(|(name, n)| format!("{name} {n}"))
+                    .collect();
+                tracing::info!(
+                    "BUFFY007 texture queue fairness at the last pass: {again} retries due (age p50 {a50}, p95 {a95}, max {amax} \
+                     frames), {fresh} fresh due (age p50 {f50}, p95 {f95}, max {fmax}), {held} held for room; since the start: \
+                     {passes} passes handed {handed} slots and looked at {looked}; passes ended: {}",
+                    stops.join(", ")
                 );
             }
             if crate::resource::held_only() {

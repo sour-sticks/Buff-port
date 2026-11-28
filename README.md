@@ -21,10 +21,6 @@
 
 </div>
 
-
-
-<sub>ScarlettPort v0.5.0 on an RTX 3060 (Series S profile, ray tracing off).</sub>
-
 ## What it is
 
 A bring-your-own-copy compatibility layer, in the spirit of Wine and Proton. No emulator, no streaming: the title's own x64 code runs on your CPU, and its RDNA2 GPU code is recompiled for your graphics card on the fly.
@@ -339,67 +335,9 @@ ScarlettPort/
 ├── patches/    our changes to XCL (xcl-stack.patch)
 ├── docs/       STATUS, RUNTIMES, BUILDING, ROADMAP,
 │               FAQ, TROUBLESHOOTING
-├── assets/     screenshots
 ├── CREDITS.md  credits for the runtime's lineage
 └── LICENSE.md  licensing overview
 ```
-
-</details>
-
-<details>
-<summary><b>Screenshots</b></summary>
-
-**Diner cutscene, v0.5.0**
-
-
-
-<sub>ScarlettPort v0.5.0 on an RTX 3060 (Series S profile, ray tracing off).</sub>
-
-**Gameplay view, lit (earlier build)**
-
-
-
-**Opening cell on an RTX 3060, default settings**
-
-
-
-<sub>The v0.4.3 runtime on an RTX 3060 under Windows 10, ray tracing off, while walking and turning: warm rim light through the fence, hair and bunks drawn. Measured at about 5 fps in this scene.</sub>
-
-**Opening cell, ray tracing on (contributor's capture, PR #25)**
-
-Before, then after:
-
-<img src="https://github.com/user-attachments/assets/5e917b82-c0bb-4cbd-bb3e-9dc3b840a42d" width="49%" alt="Cell wall before the lighting fix"> <img src="https://github.com/user-attachments/assets/99a24a6d-f9c3-432a-8d4e-443f88d9568f" width="49%" alt="Cell wall after the lighting fix">
-<img src="https://github.com/user-attachments/assets/e1312aa7-9d51-4f8a-9144-28886e0acb9f" width="49%" alt="Bunks before the lighting fix"> <img src="https://github.com/user-attachments/assets/71b78492-79b6-4d29-84f1-b07b8e3ac721" width="49%" alt="Bunks after the lighting fix">
-<img src="https://github.com/user-attachments/assets/b13bbf0a-87c7-4928-8f1f-0ce09fda5a47" width="49%" alt="Floor behind the table base with shadows disabled"> <img src="https://github.com/user-attachments/assets/014da3d5-ad7f-4b08-af21-f2dbac7a05de" width="49%" alt="Shadow behind the table base">
-
-<sub>Bounce light on the cell wall and bunk, and the table's shadow, restored by grooving6's PR #25. Captured by the contributor on an RX 7900 XTX with ray tracing switched on (`-RayTracing`, off by default). Not measured on other cards; ray tracing costs frame rate.</sub>
-
-The screenshots below were captured on an RTX 3060 under Windows 10.
-
-**Gameplay view with stand-in lighting (earlier build)**
-
-
-
-<sub>Before the title's own lighting translated: a stand-in lighting pass (sky, a sun, fog) over the world's own geometry buffers. Fences, a bin and props are drawn; terrain and most surface colours are missing.</sub>
-
-**First gameplay frame (earlier build)**
-
-
-
-<sub>The title's own movement hint, drawn over a still-black 3D picture because the lighting shaders did not all translate yet in that build.</sub>
-
-**First world geometry (earlier build)**
-
-
-
-<sub>One of the title's own render passes drawing the ground in 3D perspective. An internal pass, not a final image.</sub>
-
-**First-boot settings screen**
-
-
-
-<sub>A first-boot settings screen drawn by the title on the runtime; the window caption shows 30 fps. Other screens (title artwork, loading screens, legal notices) are left out of this repo on purpose.</sub>
 
 </details>
 
@@ -500,6 +438,7 @@ Testers with different GPUs help most right now: GPU, driver, CPU, RAM, how long
 
 - `engine/` (GPL-3.0-or-later) is a fork, with its lineage and the community work merged in credited in [`CREDITS.md`](CREDITS.md). Fork point: [`engine/UPSTREAM.md`](engine/UPSTREAM.md).
 - `runtime/xcl` is XCL by ivall and contributors (GPL-2.0-only).
+- Project Buffy runtime patches (001–009A): [`docs/BUFFY.md`](docs/BUFFY.md), credited in [`CREDITS.md`](CREDITS.md).
 - Each keeps its own `LICENSE`. See [`LICENSE.md`](LICENSE.md).
 
 </details>

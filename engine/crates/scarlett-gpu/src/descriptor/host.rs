@@ -1011,6 +1011,11 @@ impl TextureQueue {
         // By the number of the write, counted over the run.
         let newest_first = |a: &(u64, u32, u64), b: &(u64, u32, u64)| b.2.cmp(&a.2);
         again.sort_unstable_by(newest_first);
+        // Retries already fill this pass: fresh slots cannot be selected.
+        // Avoid sorting that backlog and materializing unselected retries.
+        if again.len() >= max {
+            return again.iter().take(max).map(|&(_, index, write)| (index, write)).collect();
+        }
         fresh.sort_unstable_by(newest_first);
         let mut order: Vec<(u32, u64)> = again.iter().map(|&(_, index, write)| (index, write)).collect();
         let (mut new, mut old) = (0, fresh.len());
@@ -1139,6 +1144,49 @@ impl TextureQueue {
         }
         c
     }
+
+    /// Patch 007A, diagnostics only (`SCARLETT_QUEUE_FAIRNESS=1`): how the
+    /// slots due at `frame` split between the two classes [`TextureQueue::due`]
+    /// serves (retries first: looked at before, or uploaded in part or
+    /// whole and waiting for another look; then the rest), how long each
+    /// class has waited since its write, and how many slots are held back
+    /// for lack of room on the card. Changes nothing; one walk of the queue.
+    /// `[retry due, fresh due, held, retry age p50, p95, max, fresh age p50,
+    /// p95, max]`, ages in frames.
+    fn fairness(&self, frame: u64) -> [u64; 9] {
+        let mut again: Vec<u64> = Vec::new();
+        let mut fresh: Vec<u64> = Vec::new();
+        for w in self.slots.values().filter(|w| w.due <= frame) {
+            let age = frame.saturating_sub(w.written);
+            if w.looks > 0 || w.mapped > 0 { again.push(age) } else { fresh.push(age) }
+        }
+        let [a50, a95, amax] = age_percentiles(&mut again);
+        let [f50, f95, fmax] = age_percentiles(&mut fresh);
+        [again.len() as u64, fresh.len() as u64, self.held.len() as u64, a50, a95, amax, f50, f95, fmax]
+    }
+}
+
+/// Nearest-rank 50th and 95th percentiles and the maximum of `ages`
+/// (reordered in place); zeros for none.
+fn age_percentiles(ages: &mut [u64]) -> [u64; 3] {
+    if ages.is_empty() {
+        return [0; 3];
+    }
+    let n = ages.len();
+    let mut rank = |p: usize| {
+        // ceil(p% of n) - 1, at least 0
+        let at = (n * p).div_ceil(100).saturating_sub(1).min(n - 1);
+        *ages.select_nth_unstable(at).1
+    };
+    let (p50, p95) = (rank(50), rank(95));
+    [p50, p95, ages.iter().copied().max().unwrap_or(0)]
+}
+
+/// Whether the texture queue's fairness line is asked for
+/// (`SCARLETT_QUEUE_FAIRNESS=1`; read once per process, off by default).
+pub(crate) fn queue_fairness() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("SCARLETT_QUEUE_FAIRNESS").is_some_and(|v| v == "1"))
 }
 
 /// Whether `view` is of a texture the title may fill itself: a texture it
@@ -1906,6 +1954,11 @@ impl HostHeap {
     pub(crate) fn texture_slots_due(&self, frame: u64, max: usize) -> (Vec<(u32, u64)>, [u64; 5]) {
         let textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
         (if max == 0 { Vec::new() } else { textures.due(frame, max) }, textures.census(frame))
+    }
+
+    /// See [`TextureQueue::fairness`] (Patch 007A diagnostics).
+    pub(crate) fn texture_queue_fairness(&self, frame: u64) -> [u64; 9] {
+        self.textures.lock().unwrap_or_else(|e| e.into_inner()).fairness(frame)
     }
 
     /// A number that changes when a slot is written or made due anew, and
@@ -5600,6 +5653,97 @@ mod tests {
         q.written(98, 14, 16, false);
         assert!(!q.due(15, 100).iter().any(|d| d.0 == 98));
         assert!(q.due(16, 100).iter().any(|d| d.0 == 98));
+    }
+
+    #[test]
+    fn texture_queue_selection_matches_full_sort() {
+        fn reference(queue: &TextureQueue, frame: u64, max: usize) -> Vec<(u32, u64)> {
+            let mut again: Vec<(u64, u32, u64)> = Vec::new();
+            let mut fresh: Vec<(u64, u32, u64)> = Vec::new();
+            for (&index, w) in queue.slots.iter().filter(|(_, w)| w.due <= frame) {
+                let class = if w.looks > 0 || w.mapped > 0 { &mut again } else { &mut fresh };
+                class.push((w.written, index, w.write));
+            }
+            // By the number of the write, counted over the run.
+            let newest_first = |a: &(u64, u32, u64), b: &(u64, u32, u64)| b.2.cmp(&a.2);
+            again.sort_unstable_by(newest_first);
+            fresh.sort_unstable_by(newest_first);
+            let mut order: Vec<(u32, u64)> = again.iter().map(|&(_, index, write)| (index, write)).collect();
+            let (mut new, mut old) = (0, fresh.len());
+            while new < old && order.len() < max {
+                order.push((fresh[new].1, fresh[new].2));
+                new += 1;
+                if new < old && order.len() < max {
+                    old -= 1;
+                    order.push((fresh[old].1, fresh[old].2));
+                }
+            }
+            order.truncate(max);
+            order
+        }
+
+        for count in [0u32, 1, 2, 3, 17, 257, 4096] {
+            for seed in 0..8u64 {
+                let mut q = TextureQueue::default();
+                let mut random = seed;
+                for index in 0..count {
+                    random = random.wrapping_mul(6364136223846793005).wrapping_add(1);
+                    q.written(index, random % 100, random % 13, false);
+                    if random % 3 == 0 {
+                        q.partly(index, q.writes, random % 13, 4096);
+                    }
+                }
+                for frame in [0, 6, 13] {
+                    for max in [0, 1, 2, 3, 16, 128, 512, 8192] {
+                        assert_eq!(q.due(frame, max), reference(&q, frame, max));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Patch 007A: the fairness census splits due slots as `due` serves
+    /// them, ages them from their write, counts held slots apart, and
+    /// leaves the queue and its order as they were.
+    #[test]
+    fn texture_queue_fairness_counts_classes_ages_and_held() {
+        let mut q = TextureQueue::default();
+        assert_eq!(q.fairness(0), [0; 9]);
+        // Fresh slots 0..10 written at frames 0..10, due at once.
+        for index in 0..10u32 {
+            q.written(index, u64::from(index), 0, false);
+        }
+        // Slot 3 retried (nothing to upload), slot 4 uploaded in part.
+        let w3 = q.slots[&3].write;
+        q.later(3, w3, 0, 4);
+        let w4 = q.slots[&4].write;
+        q.partly(4, w4, 0, 4096);
+        // Slot 5 held back for lack of room until frame 100.
+        let w5 = q.slots[&5].write;
+        q.hold(5, w5, 100);
+        let before = q.due(20, 100);
+        let census = q.census(20);
+        let f = q.fairness(20);
+        // Slot 3 is due again from frame 1, slot 4 at 0: both retries.
+        assert_eq!(f[0], 2, "retries due");
+        assert_eq!(f[1], 7, "fresh due: 10 less two retries less one held");
+        assert_eq!(f[2], 1, "held");
+        assert_eq!(f[0] + f[1], census[1], "classes add up to the census's due count");
+        // Retry ages 17 (slot 3) and 16 (slot 4): p50 16, p95 and max 17.
+        assert_eq!(&f[3..6], &[16, 17, 17]);
+        // Fresh ages: 20 less frames 0,1,2,6,7,8,9 = 20,19,18,14,13,12,11.
+        assert_eq!(&f[6..9], &[14, 20, 20]);
+        assert_eq!(q.due(20, 100), before, "the census changes nothing");
+    }
+
+    #[test]
+    fn age_percentiles_are_nearest_rank() {
+        assert_eq!(age_percentiles(&mut []), [0, 0, 0]);
+        assert_eq!(age_percentiles(&mut [7]), [7, 7, 7]);
+        let mut ages: Vec<u64> = (1..=100).rev().collect();
+        assert_eq!(age_percentiles(&mut ages), [50, 95, 100]);
+        let mut ages: Vec<u64> = (1..=20).collect();
+        assert_eq!(age_percentiles(&mut ages), [10, 19, 20]);
     }
 
     /// Slots held back for lack of room on the card are not handed out

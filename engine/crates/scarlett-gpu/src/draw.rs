@@ -862,6 +862,43 @@ pub(crate) static HEAP_TEXTURES_QUEUE: [AtomicU64; 5] = [const { AtomicU64::new(
 /// the ones whose first page was not there (asked by the first page alone,
 /// as before, they counted as not there at all).
 pub(crate) static HEAP_TEXTURES_PARTLY: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// Patch 007A, diagnostics only (logged with `SCARLETT_QUEUE_FAIRNESS=1`):
+/// the queue's split at the last pass (`TextureQueue::fairness`).
+pub(crate) static HEAP_TEXTURES_FAIRNESS: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+/// Patch 007A, since the start: texture passes; slots they were handed;
+/// slots they looked at; and how each pass ended, by [`PassStop`].
+pub(crate) static HEAP_TEXTURES_PASSES: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+pub(crate) static HEAP_TEXTURES_STOPS: [AtomicU64; PassStop::COUNT] = [const { AtomicU64::new(0) }; PassStop::COUNT];
+
+/// Why a texture pass stopped before the end of the slots it was handed
+/// (Patch 007A): counted only, the pass does what it did before.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PassStop {
+    /// Every slot handed out was looked at.
+    Finished = 0,
+    /// The pass's bytes were spent.
+    Bytes,
+    /// The pass's time was spent.
+    Time,
+    /// Too many slots refused for lack of room on the card.
+    Refused,
+    /// The commit reserve did not admit another texture.
+    Admit,
+    /// An upload was refused.
+    Upload,
+    /// A staging allocation was deferred or refused.
+    Staging,
+}
+
+impl PassStop {
+    pub(crate) const COUNT: usize = 7;
+    pub(crate) const NAMES: [&'static str; Self::COUNT] =
+        ["finished", "bytes spent", "time spent", "refusals for lack of room", "commit reserve", "upload refused", "staging deferred"];
+
+    fn note(self) {
+        HEAP_TEXTURES_STOPS[self as usize].fetch_add(1, Ordering::Relaxed);
+    }
+}
 static DROPPED: AtomicU64 = AtomicU64::new(0);
 
 /// Marks the last traced draw as not run on the host.
@@ -2687,6 +2724,12 @@ impl State {
             due.extend(ahead.into_iter().filter(|(index, _)| !known.contains(index)));
         }
         HEAP_TEXTURES_WAITING.store(census[0], Ordering::Relaxed);
+        // Patch 007A: the queue's split by class and age, asked for alone.
+        if crate::descriptor::host::queue_fairness() && sync.is_none() {
+            for (count, now) in HEAP_TEXTURES_FAIRNESS.iter().zip(host.texture_queue_fairness(frame)) {
+                count.store(now, Ordering::Relaxed);
+            }
+        }
         for (count, now) in HEAP_TEXTURES_QUEUE.iter().zip(census) {
             count.store(now, Ordering::Relaxed);
         }
@@ -2757,11 +2800,16 @@ impl State {
             BAKE_SERVED.store(0, Ordering::Relaxed);
         }
         let mut served = true;
+        HEAP_TEXTURES_PASSES[0].fetch_add(1, Ordering::Relaxed);
+        HEAP_TEXTURES_PASSES[1].fetch_add(due.len() as u64, Ordering::Relaxed);
+        let mut stop = PassStop::Finished;
         for (index, write) in due {
             if SPENT.load(Ordering::Relaxed) >= bytes_at_most || began.elapsed() > span {
+                stop = if SPENT.load(Ordering::Relaxed) >= bytes_at_most { PassStop::Bytes } else { PassStop::Time };
                 served = false;
                 break;
             }
+            HEAP_TEXTURES_PASSES[2].fetch_add(1, Ordering::Relaxed);
             // A placed texture whose memory is not mapped (not streamed in
             // yet, or streamed out again: the heap keeps tens of thousands
             // of such views) gets no host texture; looked at again soon (a
@@ -2886,9 +2934,11 @@ impl State {
                         // goes on, within a count that bounds one pass.
                         host.texture_slot_held(index, write, frame + most);
                         if refused > 1024 {
+                            stop = PassStop::Refused;
                             break;
                         }
                     } else if refused > 256 {
+                        stop = PassStop::Refused;
                         break;
                     }
                     continue;
@@ -2906,6 +2956,7 @@ impl State {
             // `mapped == 0` reclamation (`texture_slot_gone`) has run, and
             // before mirroring a slot to an unuploaded texture.
             if !crate::residency::admit_texture_pass(required) {
+                stop = PassStop::Admit;
                 served = false;
                 break;
             }
@@ -2942,6 +2993,7 @@ impl State {
             };
             let placed = view.as_ref().and_then(crate::descriptor::host::placed_texture);
             if crate::residency::upload_refused() {
+                stop = PassStop::Upload;
                 served = false;
                 break;
             }
@@ -2955,6 +3007,7 @@ impl State {
             };
             let texture = crate::resource::host_resource(resource);
             if crate::residency::upload_refused() {
+                stop = PassStop::Upload;
                 served = false;
                 break;
             }
@@ -3024,6 +3077,7 @@ impl State {
                 }
             }
             if ahead.is_none() && crate::residency::upload_refused() {
+                stop = PassStop::Upload;
                 served = false;
                 break;
             }
@@ -3044,6 +3098,7 @@ impl State {
             if ahead.is_none()
                 && (crate::residency::take_staging_deferred() || crate::residency::upload_refused())
             {
+                stop = PassStop::Staging;
                 served = false;
                 break;
             }
@@ -3136,6 +3191,7 @@ impl State {
                 None => host.texture_slot_done(index, write, again),
             }
         }
+        stop.note();
         if sync.is_none() && baking && served {
             BAKE_SERVED.store(host.texture_news().0 + 1, Ordering::Relaxed);
         }

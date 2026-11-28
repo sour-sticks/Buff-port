@@ -81,3 +81,7 @@ Also credited: XCL by ivall and contributors (https://github.com/ivall/xcl, GPL-
 Build and run: see `docs/BUILDING.md`, `scripts/setup-scarlett.ps1` and `scripts/play-scarlett.ps1`.
 
 - ScarlettPort naming (this repository): every crate, the executable (`scarlett.exe`), the data folder (`%LOCALAPPDATA%\ScarlettPort`) and every switch (`SCARLETT_*`) carry the ScarlettPort name since 0.4.7; `apps/scarlett/build.rs` stamps a version resource (ProductName and FileDescription "ScarlettPort"), and top-level window captions start with "ScarlettPort" (`crates/scarlett-hle/src/modules/lifecycle.rs`). The release ships the binary as `runtime\ScarlettPort-Runtime.exe`.
+
+## Project Buffy (patches 001–009A)
+
+Runtime patches for low-spec NVIDIA laptops, described in [`docs/BUFFY.md`](docs/BUFFY.md). Patch 009A (static-sampler pipelines kept out of the pipeline library) follows the approach of `pipeline/library.rs` (`with_static_samplers`) in **VIctory-NVIDIA-RT** by Kemerd, itself from **VIctory-NVIDIA** by trustno1-coder, both GPL-3.0-or-later and both descended from Marvisak/VIctory. The code was written fresh for this tree. The audit in `engine/buffy-research/nvidia-rt-audit` compared that fork against this tree; parts of it are ports from Belobug/VIctory-Belobug-AMD (romainhedouin), credited above.

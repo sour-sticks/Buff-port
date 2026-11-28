@@ -86,6 +86,56 @@ pub(super) fn folder() -> Option<PathBuf> {
 /// started at creation, since the start.
 pub(crate) static MADE: AtomicU64 = AtomicU64::new(0);
 pub(crate) static LOADED: AtomicU64 = AtomicU64::new(0);
+/// Patch 009A: pipelines made without the library because their root
+/// signature has static samplers ([`with_static_samplers`]).
+pub(crate) static BYPASSED: AtomicU64 = AtomicU64::new(0);
+
+thread_local! {
+    /// Whether the pipelines this thread makes now have static samplers
+    /// ([`with_static_samplers`]).
+    static STATIC_SAMPLERS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Patch 009A (after Kemerd/VIctory-NVIDIA-RT `pipeline/library.rs`,
+/// GPL-3.0-or-later): while the guard lives, the pipelines this thread makes
+/// have static samplers (`samplers`) and are made by the device, never
+/// loaded from or stored in the library, unless
+/// `SCARLETT_LIBRARY_STATIC_SAMPLERS=1`.
+///
+/// Why: that fork measured on an NVIDIA card (4070 SUPER) that the driver
+/// keeps static samplers in a table of its own and writes their places in
+/// it into the compiled pipeline. A pipeline loaded from the library in a
+/// later process keeps the places of the process that stored it; where the
+/// later process made other static samplers first, they are other samplers
+/// (a 3D table read through a linear sampler came back unfiltered). Not yet
+/// reproduced on this machine's RTX 4050. Made by the device, a pipeline
+/// is what D3D12 says; the library is only a shortcut, so leaving it out is
+/// the conservative choice: correct at the cost of compile time at load.
+pub(crate) fn with_static_samplers(samplers: bool) -> StaticSamplers {
+    StaticSamplers(STATIC_SAMPLERS.replace(samplers && !static_samplers_kept()))
+}
+
+/// See [`with_static_samplers`]; the setting before it comes back when it is
+/// dropped.
+pub(crate) struct StaticSamplers(bool);
+
+impl Drop for StaticSamplers {
+    fn drop(&mut self) {
+        STATIC_SAMPLERS.set(self.0);
+    }
+}
+
+/// `SCARLETT_LIBRARY_STATIC_SAMPLERS=1`: pipelines with static samplers go
+/// through the library too, as before Patch 009A. Read once per process.
+fn static_samplers_kept() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("SCARLETT_LIBRARY_STATIC_SAMPLERS").is_some_and(|v| v == "1"))
+}
+
+/// Whether a pipeline this thread makes now leaves the library out.
+fn bypass_library() -> bool {
+    STATIC_SAMPLERS.get()
+}
 pub(crate) static EARLY: AtomicU64 = AtomicU64::new(0);
 /// For the memory lines: the bytes of the library's file, kept in memory
 /// while the library lives, and the bytes the last save wrote (a buffer of
@@ -579,6 +629,12 @@ pub(crate) fn pipeline(
     create: impl FnOnce() -> windows::core::Result<ID3D12PipelineState>,
 ) -> windows::core::Result<ID3D12PipelineState> {
     let wide = HSTRING::from(name);
+    // Patch 009A: static samplers are made by the device in this process.
+    if bypass_library() {
+        MADE.fetch_add(1, Ordering::Relaxed);
+        BYPASSED.fetch_add(1, Ordering::Relaxed);
+        return create();
+    }
     let Some(library) = library() else {
         MADE.fetch_add(1, Ordering::Relaxed);
         return create();
@@ -844,6 +900,7 @@ pub(crate) fn save(now: bool) {
             made = MADE.load(Ordering::Relaxed),
             loaded = LOADED.load(Ordering::Relaxed),
             differed = DIFFERED.load(Ordering::Relaxed),
+            static_samplers_made_not_stored = BYPASSED.load(Ordering::Relaxed),
             started_early = EARLY.load(Ordering::Relaxed),
             "host pipeline library saved"
         ),
@@ -984,6 +1041,52 @@ pub(crate) fn note_used(key: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Patch 009A: the guard says static samplers for as long as it lives,
+    /// nests, and gives back what was there before.
+    #[test]
+    fn the_static_sampler_guard_nests_and_restores() {
+        if static_samplers_kept() {
+            return; // SCARLETT_LIBRARY_STATIC_SAMPLERS=1: the guard is off by request
+        }
+        assert!(!bypass_library());
+        {
+            let _outer = with_static_samplers(true);
+            assert!(bypass_library());
+            {
+                let _inner = with_static_samplers(false);
+                assert!(!bypass_library(), "a pipeline without static samplers inside goes through the library");
+            }
+            assert!(bypass_library(), "the outer setting comes back");
+        }
+        assert!(!bypass_library());
+    }
+
+    /// Patch 009A: a pipeline with static samplers is never loaded from the
+    /// library: the device makes it, and what it says comes back as it is.
+    /// (On the RTX 4050 a pipeline so loaded after another static sampler was
+    /// made sampled through that one: `examples/static_sampler_probe.rs`.)
+    #[test]
+    fn pipelines_with_static_samplers_are_made_not_loaded() {
+        if static_samplers_kept() {
+            return;
+        }
+        let _guard = with_static_samplers(true);
+        let (made, bypassed) = (MADE.load(Ordering::Relaxed), BYPASSED.load(Ordering::Relaxed));
+        let mut created = false;
+        let result = pipeline(
+            "patch009a test",
+            |_, _| panic!("a pipeline with static samplers was looked up in the library"),
+            || {
+                created = true;
+                Err(windows::core::Error::from(windows::Win32::Foundation::E_FAIL))
+            },
+        );
+        assert!(created, "the device was asked to make it");
+        assert_eq!(result.unwrap_err().code(), windows::Win32::Foundation::E_FAIL, "the device's answer is passed on");
+        assert!(MADE.load(Ordering::Relaxed) > made);
+        assert!(BYPASSED.load(Ordering::Relaxed) > bypassed);
+    }
 
     #[test]
     fn mesh_makes_are_one_at_a_time_on_amd_unless_switched() {
